@@ -287,6 +287,154 @@ def test_hermes_explicit_export_without_profile_accepts_native_profile(tmp_path,
     assert entries[0]["source"]["identity"]["session_id"] == "research-session"
 
 
+def test_hermes_unrelated_session_does_not_copy_existing_evidence(tmp_path, monkeypatch):
+    store = _isolate_hermes_exports(monkeypatch, tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _mock_git_roots(monkeypatch, repo)
+    calls = _stub_external_evaluator(monkeypatch)
+    first = _session("first")
+    source = _write_export(tmp_path / "bulk.jsonl", first)
+    original = source.read_bytes()
+    args = _sync_args(source, repo)
+    runner = CliRunner()
+    assert runner.invoke(cli, args).exit_code == 0
+    entries = repo / ".changelog" / "cli-actor" / "entries.jsonl"
+    row = _read_entries(entries)[0]
+    transcript = Path(row["transcript"]["source_jsonl"])
+    for _ in range(100):
+        assert runner.invoke(cli, args).exit_code == 0
+    assert len(calls) == 1
+    assert list((store / "logical").iterdir()) == [transcript]
+
+    _write_export(source, first, _session("second"))
+    result = runner.invoke(cli, args)
+    assert result.exit_code == 0, result.output
+    current = _read_entries(entries)
+    assert current[0] == row
+    assert len(calls) == len(current) == 2
+    assert set((store / "logical").iterdir()) == {transcript, Path(current[1]["transcript"]["source_jsonl"])}
+    assert {p.read_bytes() for p in (store / "raw").iterdir()} == {original, source.read_bytes()[len(original) :]}
+    for entry in current:
+        (raw_path,) = entry["source"]["provenance"]["raw_export_paths"]
+        assert json.loads(Path(raw_path).read_bytes())["id"] == entry["source"]["identity"]["session_id"]
+
+
+def _legacy_evidence(tmp_path, monkeypatch):
+    """Two snapshots of one session, with a shared unrelated record and a second project."""
+    store = _isolate_hermes_exports(monkeypatch, tmp_path)
+    first = tmp_path / "one"
+    second = tmp_path / "two"
+    entries = first / ".changelog" / "author" / "entries.jsonl"
+    failures = second / ".changelog" / "actors" / "other" / "failures.jsonl"
+    entries.parent.mkdir(parents=True)
+    failures.parent.mkdir(parents=True)
+    old = _session("same", messages=[_message("p", "user", "First\u2028line.", 1)])
+    new = _session("same", messages=[*old["messages"], _message("a", "assistant", "Second.", 4)])
+    hidden = _session("excluded", model_config={"_delegate_from": "same"})
+    raw_lines = [json.dumps(s, ensure_ascii=False).encode() + b"\r\n" for s in (old, new, hidden)]
+    batches = [
+        core_module._store_hermes_evidence(raw=line + raw_lines[2], subdirectory="raw") for line in raw_lines[:2]
+    ]
+    previous, _ = core_module._write_hermes_logical_artifact(root=old, sessions=[old], raw_export_paths=[batches[0]])
+    current, provenance = core_module._write_hermes_logical_artifact(
+        root=new, sessions=[new], raw_export_paths=[batches[1]]
+    )
+    unrelated = b'{"tool": "omp", "summary": "preserve me"}\r\n'
+    entry = {
+        "tool": "hermes",
+        "run_id": "fixed",
+        "created_at": "original",
+        "summary": "Keep\u2028this summary",
+        "session_dir": str(current.parent),
+        "transcript": {"source_jsonl": str(current)},
+        "source": {
+            "kind": "native_session",
+            "identity": {
+                "tool": "hermes",
+                "session_id": "same",
+                "profile_name": "work-profile",
+                "native_source_path": str(current),
+            },
+            "provenance": provenance,
+        },
+    }
+    entries.write_bytes(unrelated + json.dumps(entry, ensure_ascii=False).encode() + b"\n")
+    failure = {
+        "tool": "hermes",
+        "source_jsonl": str(previous),
+        "session_dir": str(previous.parent),
+        "error": "original",
+    }
+    failures.write_text(json.dumps(failure) + "\n")
+    args = ["changelog", "repair-hermes-exports", "--project-root", str(first), "--project-root", str(second)]
+    return store, entries, failures, args, batches, raw_lines
+
+
+def test_hermes_repair_measures_relinks_both_versions_and_repeats_cleanly(tmp_path, monkeypatch):
+    store, entries, failures, args, batches, lines = _legacy_evidence(tmp_path, monkeypatch)
+    runner = CliRunner()
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*.jsonl")}
+    report = runner.invoke(cli, args)
+    assert report.exit_code == 0, report.output
+    assert "raw_versions: 3" in report.output and "relinked: 2" in report.output
+    assert before == {p: p.read_bytes() for p in tmp_path.rglob("*.jsonl")}
+
+    result = runner.invoke(cli, [*args, "--apply"])
+    assert result.exit_code == 0, result.output
+    assert all(not p.exists() for p in batches)
+    assert {p.read_bytes() for p in (store / "raw").iterdir()} == set(lines)
+    assert entries.read_bytes().startswith(b'{"tool": "omp", "summary": "preserve me"}\r\n')
+    saved = json.loads(entries.read_bytes().split(b"\n")[1])
+    assert (saved["summary"], saved["run_id"], saved["created_at"]) == ("Keep\u2028this summary", "fixed", "original")
+    assert saved["source"]["identity"]["native_source_path"] == saved["transcript"]["source_jsonl"]
+    failure = json.loads(failures.read_bytes())
+    assert failure["error"] == "original"
+    for filename, expected in [(failure["source_jsonl"], lines[0]), (saved["transcript"]["source_jsonl"], lines[1])]:
+        path = Path(filename)
+        metadata = core_module._hermes_artifact_provenance(path)
+        (raw,) = metadata["raw_export_paths"]
+        assert Path(raw).read_bytes() == expected
+        assert core_module.parse_session_file(path)["source_format"] == "hermes_jsonl"
+        if expected == lines[1]:
+            assert metadata == saved["source"]["provenance"]
+    repeat = runner.invoke(cli, [*args, "--apply"])
+    assert repeat.exit_code == 0, repeat.output
+    assert "obsolete_files: 0" in repeat.output and "relinked: 0" in repeat.output
+
+
+def test_hermes_repair_preserves_retained_transcript_and_its_batch(tmp_path, monkeypatch):
+    _, _, failures, args, batches, _ = _legacy_evidence(tmp_path, monkeypatch)
+    backup = failures.with_suffix(".jsonl.bak")
+    backup.write_bytes(failures.read_bytes())
+    old = Path(json.loads(backup.read_bytes())["source_jsonl"])
+    result = CliRunner().invoke(cli, [*args, "--apply"])
+    assert result.exit_code == 0, result.output
+    assert old.is_file() and batches[0].is_file()
+    assert not batches[1].exists()
+    assert core_module._hermes_artifact_provenance(old)["raw_export_paths"] == [str(batches[0])]
+
+
+@pytest.mark.parametrize("problem", ["symlink", "damaged", "space", "mismatched"])
+def test_hermes_repair_refuses_unsafe_changes(tmp_path, monkeypatch, problem):
+    store, entries, failures, args, batches, _ = _legacy_evidence(tmp_path, monkeypatch)
+    if problem == "symlink":
+        (entries.parent / "indirect").symlink_to(failures)
+    elif problem == "damaged":
+        batches[1].write_bytes(b"truncated")
+    elif problem == "space":
+        import shutil
+
+        monkeypatch.setattr(shutil, "disk_usage", lambda _: type("Usage", (), {"free": 0}))
+    else:
+        entries.write_bytes(entries.read_bytes().replace(b'"session_id": "same"', b'"session_id": "wrong"'))
+    previous = {p: p.read_bytes() for p in tmp_path.rglob("*.jsonl")}
+    result = CliRunner().invoke(cli, [*args, "--apply"])
+    assert result.exit_code != 0
+    assert "Hermes repair stopped" in result.output
+    assert previous == {p: p.read_bytes() for p in tmp_path.rglob("*.jsonl")}
+
+
 def test_hermes_compaction_resume_and_cross_file_resync_upsert_one_row(tmp_path, monkeypatch):
     _isolate_hermes_exports(monkeypatch, tmp_path)
     repo_root = tmp_path / "repo"
@@ -784,7 +932,7 @@ def test_hermes_empty_lineages_skip_evaluation_but_read_only_continuations_sync(
     assert empty.exit_code == 0, empty.output
     assert calls == []
     assert not (repo / ".changelog").exists()
-    assert any(path.read_bytes() == empty_raw for path in export_dir.glob("raw/*.jsonl"))
+    assert {path.read_bytes() for path in export_dir.glob("raw/*.jsonl")} == set(empty_raw.splitlines(keepends=True))
 
     read_only_child = _session(
         "read-only-child",

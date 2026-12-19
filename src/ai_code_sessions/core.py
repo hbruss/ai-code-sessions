@@ -4,6 +4,7 @@ import json
 import html
 import hashlib
 import importlib.resources as importlib_resources
+import io
 import itertools
 from dataclasses import dataclass
 import logging
@@ -796,7 +797,7 @@ def _parse_hermes_session_jsonl(filepath: Path) -> dict:
         raise ValueError("Hermes export contains no session records")
 
     if sessions[0].get(_HERMES_ARTIFACT_ROOT_KEY) == sessions[0].get("id"):
-        _hermes_logical_identity_from_source(Path(filepath))
+        _hermes_logical_identity(sessions)
     else:
         groups = _hermes_group_records(sessions)
         if len(sessions) == 1:
@@ -5461,8 +5462,8 @@ _HERMES_ARTIFACT_PROVENANCE_KEY = "_ai_code_sessions_provenance"
 def _hermes_exports_dir() -> Path:
     override = os.environ.get("CTX_HERMES_EXPORTS_DIR")
     if override and override.strip():
-        return Path(override).expanduser().resolve()
-    return _global_config_path().parent / "hermes-exports"
+        return Path(override).expanduser().absolute()
+    return (_global_config_path().parent / "hermes-exports").absolute()
 
 
 def _store_hermes_evidence(*, raw: bytes, subdirectory: str) -> Path:
@@ -5473,6 +5474,12 @@ def _store_hermes_evidence(*, raw: bytes, subdirectory: str) -> Path:
     try:
         export_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         directory.mkdir(mode=0o700, exist_ok=True)
+        if export_directory.is_symlink() or directory.is_symlink() or destination.is_symlink():
+            raise ValueError(f"Refusing symlink in Hermes evidence path: {destination}")
+        if destination.exists():
+            if destination.read_bytes() != raw:
+                raise ValueError(f"Hermes evidence digest collision at {destination}")
+            return destination.resolve()
         descriptor, temporary_name = tempfile.mkstemp(prefix=f".{digest}.", suffix=".tmp", dir=directory)
         temporary = Path(temporary_name)
         try:
@@ -5510,37 +5517,48 @@ def _hermes_run_export(*, profile: str, session_id: str | None = None) -> bytes:
     return result.stdout or b""
 
 
-def _hermes_records_from_bytes(raw: bytes, *, skip_unidentified_profiles: bool = False) -> list[dict]:
+def _hermes_record(line: bytes, line_number: int, *, allow_unidentified: bool = False) -> dict:
     try:
-        text = raw.decode("utf-8")
+        record = json.loads(line.decode("utf-8"))
     except UnicodeDecodeError as error:
         raise ValueError(f"Hermes export is not valid UTF-8: {error}") from None
-    records = []
-    for line_number, line in enumerate(text.split("\n"), start=1):
-        if not line.strip():
-            continue
-        try:
-            record = json.loads(line)
-        except json.JSONDecodeError as error:
-            raise ValueError(f"Malformed Hermes JSONL on line {line_number}: {error.msg}") from None
-        if not isinstance(record, dict) or not isinstance(record.get("messages"), list):
-            raise ValueError(f"Hermes export line {line_number} is not a native session object")
-        session_id = record.get("id")
-        profile_name = record.get("profile_name")
-        source = record.get("source")
-        if not isinstance(session_id, str) or not session_id.strip():
-            raise ValueError(f"Hermes export line {line_number} is missing a usable session id")
-        if not isinstance(source, str) or not source.strip():
-            raise ValueError(f"Hermes export line {line_number} is missing a session source")
-        parent_id = record.get("parent_session_id")
-        if parent_id is not None and (not isinstance(parent_id, str) or not parent_id.strip()):
-            raise ValueError(f"Hermes session {session_id!r} has an unparseable parent id")
-        if not isinstance(profile_name, str) or not profile_name.strip():
-            if skip_unidentified_profiles and (profile_name is None or isinstance(profile_name, str)):
-                continue
+    except json.JSONDecodeError as error:
+        raise ValueError(f"Malformed Hermes JSONL on line {line_number}: {error.msg}") from None
+    if not isinstance(record, dict) or not isinstance(record.get("messages"), list):
+        raise ValueError(f"Hermes export line {line_number} is not a native session object")
+    session_id = record.get("id")
+    profile_name = record.get("profile_name")
+    source = record.get("source")
+    if not isinstance(session_id, str) or not session_id.strip():
+        raise ValueError(f"Hermes export line {line_number} is missing a usable session id")
+    if not isinstance(source, str) or not source.strip():
+        raise ValueError(f"Hermes export line {line_number} is missing a session source")
+    parent_id = record.get("parent_session_id")
+    if parent_id is not None and (not isinstance(parent_id, str) or not parent_id.strip()):
+        raise ValueError(f"Hermes session {session_id!r} has an unparseable parent id")
+    if not isinstance(profile_name, str) or not profile_name.strip():
+        if not (allow_unidentified and (profile_name is None or isinstance(profile_name, str))):
             raise ValueError(f"Hermes export line {line_number} is missing a runtime profile name")
-        records.append(record)
-    return records
+    return record
+
+
+def _hermes_records_from_bytes(raw: bytes, *, allow_unidentified: bool = False) -> list[dict]:
+    return [
+        _hermes_record(line, n, allow_unidentified=allow_unidentified)
+        for n, line in enumerate(io.BytesIO(raw), 1)
+        if not line.isspace()
+    ]
+
+
+def _retain_hermes_records(raw: bytes, records: list[dict]) -> dict[tuple[str, str], Path]:
+    """Publish only after input validation, keeping the exact LF-delimited bytes, including CRLF."""
+    paths = {}
+    lines = (line for line in io.BytesIO(raw) if not line.isspace())
+    for record, line in zip(records, lines, strict=True):
+        path = _store_hermes_evidence(raw=line, subdirectory="raw")
+        if profile := record.get("profile_name"):
+            paths.setdefault((profile, record["id"]), path)
+    return paths
 
 
 def _read_hermes_export(source_jsonl: Path) -> tuple[bytes, list[dict]]:
@@ -5705,6 +5723,10 @@ def _hermes_session_window(sessions: list[dict]) -> tuple[datetime | None, datet
 
 def _hermes_logical_identity_from_source(source_jsonl: Path) -> tuple[str, str]:
     _, records = _read_hermes_export(source_jsonl)
+    return _hermes_logical_identity(records)
+
+
+def _hermes_logical_identity(records: list[dict]) -> tuple[str, str]:
     if not records:
         raise ValueError("Hermes logical artifact contains no session records")
     root = records[0]
@@ -5752,14 +5774,12 @@ def _hermes_logical_identity_from_source(source_jsonl: Path) -> tuple[str, str]:
 
 
 def _hermes_artifact_provenance(source_jsonl: Path) -> dict:
-    _hermes_logical_identity_from_source(source_jsonl)
     _, records = _read_hermes_export(source_jsonl)
+    _hermes_logical_identity(records)
     return dict(records[0][_HERMES_ARTIFACT_PROVENANCE_KEY])
 
 
-def _write_hermes_logical_artifact(
-    *, root: dict, sessions: list[dict], raw_export_paths: list[Path]
-) -> tuple[Path, dict]:
+def _hermes_logical_payload(*, root: dict, sessions: list[dict], raw_export_paths: list[Path]) -> tuple[bytes, dict]:
     profile_name = root["profile_name"]
     physical_ids = [session["id"] for session in sessions]
     transport_profiles = sorted(
@@ -5786,16 +5806,23 @@ def _write_hermes_logical_artifact(
     raw = "".join(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n" for record in artifact_records).encode(
         "utf-8"
     )
+    return raw, provenance
+
+
+def _write_hermes_logical_artifact(
+    *, root: dict, sessions: list[dict], raw_export_paths: list[Path]
+) -> tuple[Path, dict]:
+    raw, provenance = _hermes_logical_payload(root=root, sessions=sessions, raw_export_paths=raw_export_paths)
     return _store_hermes_evidence(raw=raw, subdirectory="logical"), provenance
 
 
-def _hermes_candidates_from_records(records: list[dict], raw_export_paths: list[Path]) -> list[dict]:
+def _hermes_candidates_from_records(records: list[dict], raw_paths: dict[tuple[str, str], Path]) -> list[dict]:
     candidates = []
     for root, sessions in _hermes_group_records(records):
         source_jsonl, provenance = _write_hermes_logical_artifact(
             root=root,
             sessions=sessions,
-            raw_export_paths=raw_export_paths,
+            raw_export_paths=[raw_paths[(s["profile_name"], s["id"])] for s in sessions],
         )
         start_dt, end_dt = _hermes_session_window(sessions)
         if start_dt is None or end_dt is None:
@@ -5872,8 +5899,7 @@ def _hermes_candidates_from_export(source_jsonl: Path, *, profile: str | None = 
                 f"Hermes export profile mismatch: expected runtime profile {profile!r}, "
                 f"found {', '.join(repr(name) for name in mismatched)}"
             )
-    raw_path = _store_hermes_evidence(raw=raw, subdirectory="raw")
-    return _hermes_candidates_from_records(records, [raw_path])
+    return _hermes_candidates_from_records(records, _retain_hermes_records(raw, records))
 
 
 _CODEX_TOOL_PATH_HINT_RE = re.compile(r"(?<![\w:/])(?:~(?:/[^\s\"'`|;&<>$)]+)?|/[^\s\"'`|;&<>$)]+)")
@@ -6217,9 +6243,10 @@ def _discover_native_omp_sessions(*, since: datetime, until: datetime) -> list[d
 def _discover_native_hermes_sessions(*, since: datetime, until: datetime, profile: str) -> list[dict]:
     # Hermes bulk time filters exclude active sessions; apply the window locally.
     raw = _hermes_run_export(profile=profile)
-    raw_paths = [_store_hermes_evidence(raw=raw, subdirectory="raw")]
-    exported = _hermes_records_from_bytes(raw, skip_unidentified_profiles=True)
-    records = [record for record in exported if record["profile_name"] == profile]
+    exported = _hermes_records_from_bytes(raw, allow_unidentified=True)
+    raw_paths = _retain_hermes_records(raw, exported)
+    records = [record for record in exported if record.get("profile_name") == profile]
+    del raw, exported
     if not records:
         return []
 
@@ -6257,14 +6284,14 @@ def _discover_native_hermes_sessions(*, since: datetime, until: datetime, profil
         if parent_id is None or parent_id in by_id:
             continue
         parent_raw = _hermes_run_export(profile=profile, session_id=parent_id)
-        parent_path = _store_hermes_evidence(raw=parent_raw, subdirectory="raw")
-        raw_paths.append(parent_path)
         parent_export = _hermes_records_from_bytes(parent_raw)
+        parent_paths = _retain_hermes_records(parent_raw, parent_export)
         matches = [item for item in parent_export if item["id"] == parent_id]
         if not matches:
             raise ValueError(f"Hermes export did not return required ancestor {parent_id!r}")
         if any(item["profile_name"] != profile for item in matches):
             raise ValueError(f"Hermes ancestor {parent_id!r} belongs to a different runtime profile")
+        raw_paths[(profile, parent_id)] = parent_paths[(profile, parent_id)]
         for parent in matches:
             records.append(parent)
             by_id[parent["id"]] = parent
