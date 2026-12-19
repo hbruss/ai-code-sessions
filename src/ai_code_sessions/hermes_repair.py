@@ -35,10 +35,12 @@ def _checked_path(path: Path) -> Path:
     return path
 
 
-def _stamp(path: Path) -> tuple:
+def _stamp(path: Path, *, staging: Path | None = None) -> tuple:
     info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != (2 if staging else 1):
         raise ValueError(f"Not a private regular file: {path}")
+    if staging and not os.path.samestat(info, staging.lstat()):
+        raise ValueError(f"Unexpected evidence hard link: {path}")
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
@@ -48,6 +50,7 @@ def _replace_changelog(path: Path, data: bytes, stamp: tuple) -> None:
         with os.fdopen(fd, "wb") as out:
             out.write(data)
             out.flush()
+            os.fchmod(out.fileno(), path.lstat().st_mode & 0o777)
             os.fsync(out.fileno())
         if _stamp(path) != stamp:
             raise ValueError(f"Changelog changed during repair: {path}")
@@ -60,6 +63,8 @@ class _Inventory:
     def __init__(self, root: Path):
         self.root = _checked_path(root)
         self.originals = {}
+        self.staging = set()
+        self.linked = {}
         self.sizes = {}
         self.pinned = set()
         # Keep offsets and hashes, not the contents of historical profile exports.
@@ -71,11 +76,30 @@ class _Inventory:
         self.counts = Counter(entries=0, failures=0, relinked=0, raw_files=0, logical_files=0)
 
     def _files(self, kind: str):
-        directory = _checked_path(self.root / kind)
+        directory = self.root / kind
+        if kind == "logical" and not directory.is_symlink() and not directory.exists():
+            return
+        directory = _checked_path(directory)
+        # A stopped publisher can leave its private tempfile before or just after os.link.
+        # Leave it untouched. Only a verified pair may share an evidence inode.
+        for temp in directory.glob(".*.tmp"):
+            match = re.fullmatch(r"\.([0-9a-f]{64})\.[a-z0-9_]{8}\.tmp", temp.name)
+            if not match:
+                continue
+            info = temp.lstat()
+            if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                raise ValueError(f"Not a private staging file: {temp}")
+            dest = directory / f"{match[1]}.jsonl"
+            if info.st_nlink == 2:
+                self.linked[dest] = temp
+            _stamp(temp, staging=dest if info.st_nlink == 2 else None)
+            self.staging.add(temp)
         for p in directory.iterdir():
+            if p in self.staging:
+                continue
             if not re.fullmatch(r"[0-9a-f]{64}\.jsonl", p.name):
                 raise ValueError(f"Unrecognized file in {kind} store; inspect before repair")
-            self.originals[p] = _stamp(p)
+            self.originals[p] = _stamp(p, staging=self.linked.get(p))
             self.counts[f"{kind}_files"] += 1
             yield p
 
@@ -102,8 +126,10 @@ class _Inventory:
                     fingerprint, target = versions[key]
                     if records.setdefault(fingerprint, target) != target:
                         raise ValueError(f"Ambiguous physical record versions in {batch.name}")
-            if digest.hexdigest() != batch.stem or not records:
-                raise ValueError(f"Empty or damaged Hermes export: {batch.name}")
+            if digest.hexdigest() != batch.stem:
+                raise ValueError(f"Damaged Hermes export: {batch.name}")
+            if not records:
+                self.pinned.add(batch)
 
     def index_logical(self):
         for path in self._files("logical"):
@@ -142,6 +168,9 @@ class _Inventory:
 
     def _protect(self, data: bytes):
         # Non-owned rows, preserved notes and backups are roots, not rewrite targets.
+        # Normalize JSON escapes for ASCII path characters without rewriting the backup.
+        if b"\\/" in data or b"\\u" in data:
+            data = re.sub(rb"\\(?:/|u00[0-7][0-9a-fA-F])", lambda m: json.loads(b'"' + m[0] + b'"').encode(), data)
         for match in re.finditer(rb"(raw|logical)/([0-9a-f]{64}\.jsonl)", data):
             path = self.root / match[1].decode() / match[2].decode()
             if path in self.originals:
@@ -247,6 +276,9 @@ def repair_hermes_exports(projects: tuple[Path, ...], *, apply: bool = False) ->
         replacement = plan.changelog(p, original)
         if replacement != original:
             changes[p] = replacement
+    for path in plan.linked:
+        plan.pinned.add(path)
+        plan.pinned.update(plan.dependencies.get(path, ()))
     remove = plan.originals.keys() - plan.sizes.keys() - plan.pinned
     fragment = os.statvfs(plan.root).f_frsize
 
@@ -279,7 +311,9 @@ def repair_hermes_exports(projects: tuple[Path, ...], *, apply: bool = False) ->
         raise ValueError(f"Insufficient space for replacements: {peak - free} bytes short")
 
     def unchanged():
-        if _changelogs(projects) != logs or any(_stamp(p) != stamp for p, stamp in plan.originals.items()):
+        if _changelogs(projects) != logs or any(
+            _stamp(p, staging=plan.linked.get(p)) != stamp for p, stamp in plan.originals.items()
+        ):
             raise ValueError("Inputs changed during repair. Keep all evidence and repeat the inventory.")
 
     unchanged()
@@ -296,9 +330,10 @@ def repair_hermes_exports(projects: tuple[Path, ...], *, apply: bool = False) ->
         if plan.changelog(path, data) != data:
             raise ValueError(f"Unresolved references in {path}")
     unchanged()
+    expected = plan.originals.keys() | plan.sizes.keys() | plan.staging
     for kind in ("logical", "raw"):
         directory = _checked_path(plan.root / kind)
-        if set(directory.iterdir()) != {p for p in plan.originals.keys() | plan.sizes.keys() if p.parent == directory}:
+        if set(directory.iterdir()) != {p for p in expected if p.parent == directory}:
             raise ValueError("Export inventory changed during repair")
     if plan.pinned & remove:
         raise ValueError("A reference still needs the original evidence")

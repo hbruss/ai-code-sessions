@@ -1,5 +1,6 @@
 """End-to-end changelog CLI behavior for Hermes native exports."""
 
+import hashlib
 import importlib
 import json
 import subprocess
@@ -374,6 +375,9 @@ def _legacy_evidence(tmp_path, monkeypatch):
 def test_hermes_repair_measures_relinks_both_versions_and_repeats_cleanly(tmp_path, monkeypatch):
     store, entries, failures, args, batches, lines = _legacy_evidence(tmp_path, monkeypatch)
     runner = CliRunner()
+    empty = core_module._store_hermes_evidence(raw=b"", subdirectory="raw")
+    entries.chmod(0o640)
+    failures.chmod(0o600)
     before = {p: p.read_bytes() for p in tmp_path.rglob("*.jsonl")}
     report = runner.invoke(cli, args)
     assert report.exit_code == 0, report.output
@@ -383,7 +387,10 @@ def test_hermes_repair_measures_relinks_both_versions_and_repeats_cleanly(tmp_pa
     result = runner.invoke(cli, [*args, "--apply"])
     assert result.exit_code == 0, result.output
     assert all(not p.exists() for p in batches)
-    assert {p.read_bytes() for p in (store / "raw").iterdir()} == set(lines)
+    assert empty.read_bytes() == b""
+    assert {p.read_bytes() for p in (store / "raw").iterdir()} == {*lines, b""}
+    assert entries.stat().st_mode & 0o777 == 0o640
+    assert failures.stat().st_mode & 0o777 == 0o600
     assert entries.read_bytes().startswith(b'{"tool": "omp", "summary": "preserve me"}\r\n')
     saved = json.loads(entries.read_bytes().split(b"\n")[1])
     assert (saved["summary"], saved["run_id"], saved["created_at"]) == ("Keep\u2028this summary", "fixed", "original")
@@ -403,10 +410,43 @@ def test_hermes_repair_measures_relinks_both_versions_and_repeats_cleanly(tmp_pa
     assert "obsolete_files: 0" in repeat.output and "relinked: 0" in repeat.output
 
 
-def test_hermes_repair_preserves_retained_transcript_and_its_batch(tmp_path, monkeypatch):
+def test_hermes_repair_reports_raw_only_store_without_creating_transcripts(tmp_path, monkeypatch):
+    store = _isolate_hermes_exports(monkeypatch, tmp_path)
+    (tmp_path / ".changelog").mkdir()
+    raw = json.dumps(_session("excluded", model_config={"_delegate_from": "parent"})).encode()
+    source = core_module._store_hermes_evidence(raw=raw, subdirectory="raw")
+    args = ["changelog", "repair-hermes-exports", "--project-root", str(tmp_path)]
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 0, result.output
+    assert "raw_versions: 1" in result.output and "logical_files: 0" in result.output
+    assert not (store / "logical").exists() and source.read_bytes() == raw
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_hermes_repair_resumes_after_interrupted_publication(tmp_path, monkeypatch, linked):
+    store, entries, _, args, _, lines = _legacy_evidence(tmp_path, monkeypatch)
+    digest = hashlib.sha256(lines[1]).hexdigest()
+    temp = store / "raw" / f".{digest}.ab12_cd3.tmp"
+    temp.write_bytes(lines[1] if linked else lines[1][:10])
+    temp.chmod(0o600)
+    if linked:
+        (store / "raw" / f"{digest}.jsonl").hardlink_to(temp)
+
+    runner = CliRunner()
+    report = runner.invoke(cli, args)
+    assert report.exit_code == 0 and "relinked: 2" in report.output
+    result = runner.invoke(cli, [*args, "--apply"])
+    assert result.exit_code == 0, result.output
+    saved = json.loads(entries.read_bytes().split(b"\n")[1])
+    assert Path(saved["source"]["provenance"]["raw_export_paths"][0]).read_bytes() == lines[1]
+    assert temp.read_bytes() == (lines[1] if linked else lines[1][:10])
+
+
+@pytest.mark.parametrize("separator", [b"/", b"\\/", b"\\u002f"])
+def test_hermes_repair_preserves_retained_transcript_and_its_batch(tmp_path, monkeypatch, separator):
     _, _, failures, args, batches, _ = _legacy_evidence(tmp_path, monkeypatch)
     backup = failures.with_suffix(".jsonl.bak")
-    backup.write_bytes(failures.read_bytes())
+    backup.write_bytes(failures.read_bytes().replace(b"/", separator))
     old = Path(json.loads(backup.read_bytes())["source_jsonl"])
     result = CliRunner().invoke(cli, [*args, "--apply"])
     assert result.exit_code == 0, result.output
@@ -415,11 +455,15 @@ def test_hermes_repair_preserves_retained_transcript_and_its_batch(tmp_path, mon
     assert core_module._hermes_artifact_provenance(old)["raw_export_paths"] == [str(batches[0])]
 
 
-@pytest.mark.parametrize("problem", ["symlink", "damaged", "space", "mismatched"])
+@pytest.mark.parametrize("problem", ["symlink", "damaged", "space", "mismatched", "unknown", "hardlink"])
 def test_hermes_repair_refuses_unsafe_changes(tmp_path, monkeypatch, problem):
     store, entries, failures, args, batches, _ = _legacy_evidence(tmp_path, monkeypatch)
     if problem == "symlink":
         (entries.parent / "indirect").symlink_to(failures)
+    elif problem == "unknown":
+        (store / "raw" / ".other.tmp").write_bytes(b"private")
+    elif problem == "hardlink":
+        (tmp_path / "external.jsonl").hardlink_to(batches[0])
     elif problem == "damaged":
         batches[1].write_bytes(b"truncated")
     elif problem == "space":
