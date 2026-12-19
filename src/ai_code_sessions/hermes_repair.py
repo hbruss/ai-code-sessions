@@ -45,13 +45,19 @@ def _stamp(path: Path, *, staging: Path | None = None) -> tuple:
 
 
 def _replace_changelog(path: Path, data: bytes, stamp: tuple) -> None:
+    original = path.lstat()
+    if original.st_ctime_ns != stamp[-1]:
+        raise ValueError(f"Changelog changed during repair: {path}")
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
         with os.fdopen(fd, "wb") as out:
             out.write(data)
             out.flush()
-            os.fchmod(out.fileno(), path.lstat().st_mode & 0o777)
-            os.fsync(out.fileno())
+            temporary = os.fstat(fd)
+            if (temporary.st_uid, temporary.st_gid) != (original.st_uid, original.st_gid):
+                os.fchown(fd, original.st_uid, original.st_gid)
+            os.fchmod(fd, original.st_mode & 0o777)
+            os.fsync(fd)
         if _stamp(path) != stamp:
             raise ValueError(f"Changelog changed during repair: {path}")
         os.replace(name, path)
