@@ -560,6 +560,11 @@ ais changelog backfill --evaluator claude --max-concurrency 5
 | `--model` | Model override for evaluator |
 | `--max-concurrency` | Max concurrent evaluations (Claude only, default: 5) |
 
+### `ais changelog repair-hermes-exports`
+
+[Measure and reclaim duplicate Hermes exports](docs/changelog.md#repair-older-hermes-exports)
+without regenerating summaries. Report only by default.
+
 ### `ais changelog repair-native-sync`
 
 Report and optionally repair duplicate logical native-session rows previously written by sync.

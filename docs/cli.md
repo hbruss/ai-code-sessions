@@ -541,6 +541,15 @@ ais changelog sync --all --dry-run
 
 ---
 
+### `ais changelog repair-hermes-exports`
+
+Measure older Hermes exports without running sync. Repeat `--project-root`
+for **all** projects sharing the private store. `--apply` rewrites affected
+links and removes verified redundant copies. See [backup requirements and
+recovery](changelog.md#repair-older-hermes-exports) before applying.
+
+---
+
 ### `ais changelog since`
 
 Query changelog entries since a specific date or git commit. Useful for reviewing recent work or generating reports.

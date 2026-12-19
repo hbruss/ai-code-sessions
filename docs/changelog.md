@@ -145,8 +145,8 @@ Discovery targets `default` if it is omitted. Explicit source/profile mismatches
 are errors.
 
 Discovery exports the selected profile without Hermes's bulk time filters,
-which exclude active sessions, then applies `--since`/`--until` locally. The
-retained raw export can therefore include sessions outside the sync window.
+which exclude active sessions, then applies `--since`/`--until` locally. Raw
+records can therefore include sessions outside the sync window.
 Discovery skips session records without a runtime profile rather than assigning
 one. Explicit imports and required ancestors still reject missing profiles.
 
@@ -176,12 +176,32 @@ conversations with real discussion remain eligible even without file changes.
 Active and compaction-archived messages contribute evidence; undone/inactive
 messages remain in the raw export but not the summary digest. Repeated message
 UIDs use the latest exported version; native tool-occurrence UIDs keep results
-paired with their calls even when provider-facing call IDs repeat. Native export
-snapshots and self-contained logical-session artifacts are retained privately
-under `hermes-exports/` beside the application's global config. Set
-`CTX_HERMES_EXPORTS_DIR` to use another location. Even `--dry-run` may materialize
-these source artifacts; it does not write changelog entries. Keep the artifacts:
-the changelog's `transcript.source_jsonl` points to its logical-session evidence.
+paired with their calls even when provider-facing call IDs repeat. AIS keeps
+one private copy of each distinct raw session record under `hermes-exports/raw/`
+beside the global config. Each `logical/` transcript references only its own
+records. Another conversation changing does not create a copy of this one.
+`CTX_HERMES_EXPORTS_DIR` selects a different store. Even `sync --dry-run` can
+save evidence. Keep it: `transcript.source_jsonl` points to the logical file.
+
+### Repair older Hermes exports
+
+`ais changelog repair-hermes-exports` reports bytes retained, net bytes
+reclaimable and peak additional space before removing anything. It does not
+run Hermes or an evaluator. Include **every** project and worktree sharing
+the store, not just the last one synced:
+
+```bash
+ais changelog repair-hermes-exports --project-root /path/to/one --project-root /path/to/two
+```
+
+Before adding `--apply`, stop all writers, verify a private, restorable
+backup of the store and changelogs, and check the report. The command can
+only see references in the supplied `.changelog` trees. Don't apply if
+other references are unaccounted for. It keeps distinct historical versions,
+publishes verified replacements, updates entry and failure links without
+regenerating summaries, then removes redundant copies. If interrupted,
+keep the new links and repeat the inventory. To roll back, restore and
+verify the old evidence **before** restoring the old changelogs.
 
 ### Historical Cleanup: Duplicate Native-Session Rows (`repair-native-sync`)
 

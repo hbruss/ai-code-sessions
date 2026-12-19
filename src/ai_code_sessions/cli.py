@@ -2781,6 +2781,31 @@ def _echo_repair_subagent_sync_record_lines(*, label: str, records: object) -> N
             click.echo(line)
 
 
+@changelog_cli.command("repair-hermes-exports")
+@click.option(
+    "--project-root",
+    "projects",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    multiple=True,
+    required=True,
+    help="Repeat for every project and worktree sharing this private Hermes store.",
+)
+@click.option(
+    "--apply", is_flag=True, help="Relink and remove redundant copies after verifying a backup and pausing sync."
+)
+def changelog_repair_hermes_exports_cmd(projects, apply):
+    """Measure Hermes export duplication without running sync. No writes unless --apply."""
+    from .hermes_repair import repair_hermes_exports
+
+    try:
+        report = repair_hermes_exports(projects, apply=apply)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise click.ClickException(f"Hermes repair stopped: {exc}") from exc
+    click.echo("Applied Hermes export repair" if apply else "Hermes export inventory (read-only)")
+    for key, value in report.items():
+        click.echo(f"{key}: {value}")
+
+
 @changelog_cli.command("repair-native-sync")
 @click.option(
     "--project-root",

@@ -304,6 +304,11 @@ def test_hermes_exports_split_compression_branches_and_exclude_delegates(tmp_pat
     by_root = {candidate["session_id"]: candidate for candidate in candidates}
     assert set(by_root) == {"root", "branch", "reset"}
     assert by_root["root"]["physical_session_ids"] == ["root", "compressed"]
+    assert {json.loads(Path(p).read_bytes())["id"] for p in by_root["root"]["raw_export_paths"]} == {
+        "root",
+        "compressed",
+    }
+    assert [json.loads(Path(p).read_bytes())["id"] for p in by_root["branch"]["raw_export_paths"]] == ["branch"]
     assert by_root["branch"]["physical_session_ids"] == ["branch"]
     assert by_root["reset"]["physical_session_ids"] == ["reset"]
 
@@ -387,7 +392,10 @@ elif "--newer-than" not in sys.argv:
         "child-transport",
         "root-transport",
     ]
-    assert len(candidate["raw_export_paths"]) == 2
+    assert {json.loads(Path(p).read_bytes())["id"] for p in candidate["raw_export_paths"]} == {
+        "native-root",
+        "native-child",
+    }
 
 
 def test_hermes_project_binding_cannot_override_recorded_metadata(tmp_path, monkeypatch):
@@ -615,6 +623,10 @@ def test_hermes_discovery_skips_unidentified_profiles_but_explicit_imports_rejec
     assert [(candidate["profile_name"], candidate["session_id"]) for candidate in candidates] == [
         ("research", "identified")
     ]
+    assert {json.loads(p.read_bytes())["id"] for p in (tmp_path / "exports" / "raw").iterdir()} == {
+        "identified",
+        "unidentified",
+    }
     with pytest.raises(ValueError):
         core._hermes_candidates_from_export(source, profile="research")
 
